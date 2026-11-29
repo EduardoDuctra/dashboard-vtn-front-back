@@ -11,10 +11,14 @@ import com.micromobilidade.vtn.vtn.repository.EventoUFSMRepository;
 import com.micromobilidade.vtn.vtn.repository.InversorRepository;
 import jakarta.annotation.PostConstruct;
 import jakarta.transaction.Transactional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -25,10 +29,13 @@ import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Service
 public class EventoService {
+
+    private static final Logger log = LoggerFactory.getLogger(EventoService.class);
 
     private final RestClient restClient;
     private final String urlUFSM;
@@ -93,42 +100,44 @@ public class EventoService {
                             .toEpochMilli()
             );
 
-            agendarEventoEnergy(dto);
+            agendarEventoEnergy(evento, dto);
         }
     }
 
 
     public void cadastrarEventoBanco (EventoFrontDTO eventoFrontDTO) {
 
-        System.out.println("Valor recebido do front: "+eventoFrontDTO.value());
+        try {
+            publicarDTOApiUFSM(eventoFrontDTO);
+            log.info("UFSM aceitou o comando tipo={} inícioMs={}", eventoFrontDTO.type(), eventoFrontDTO.startTime());
+        } catch (RuntimeException e) {
+            log.warn("Envio do comando à UFSM sem confirmação tipo={} inícioMs={} erro={}",
+                    eventoFrontDTO.type(), eventoFrontDTO.startTime(), e.getClass().getSimpleName());
+            throw e;
+        }
 
-        String respostaUFSM = publicarDTOApiUFSM(eventoFrontDTO);
-        System.out.println("Resposta UFSM: " + respostaUFSM);
-
-        String respostaEnergy = agendarEventoEnergy(eventoFrontDTO);
-        System.out.println("Resposta Energy2Go: " + respostaEnergy);
-        EventoEntity evento = null;
+        EventoEntity evento;
 
         try {
-
-            Thread.sleep(5000);
 
             //salvar em evento
             evento = salvarEventoBanco(eventoFrontDTO);
         } catch (Exception e) {
-            System.out.println("Erro ao salvar do Evento");
+            log.warn("Falha ao salvar evento no banco após aceite da UFSM tipo={} inícioMs={} erro={}",
+                    eventoFrontDTO.type(), eventoFrontDTO.startTime(), e.getClass().getSimpleName());
             throw new RuntimeException(e);
         }
 
+        agendarEventoEnergy(evento, eventoFrontDTO);
         try {
-            //salvar nas respectivas tabelas UFSM e E2G
-            //busco na API -> acho o ID
+            Thread.sleep(5000);
+
+            // Busca o ID da UFSM para salvar o vínculo local.
             EventoFrontDTO retornoComID = buscarEventoApi(eventoFrontDTO);
             salvarEventoApiBanco(evento, retornoComID);
-
-            salvarEventoEnergy2Go(evento, eventoFrontDTO);
         } catch (Exception e) {
-            System.out.println("Erro ao salvar do Evento nas tabelas UFSM ou Energy2GO");
+            log.warn("Falha ao consultar evento na UFSM ou salvar vínculos no banco tipo={} inícioMs={} erro={}",
+                    eventoFrontDTO.type(), eventoFrontDTO.startTime(), e.getClass().getSimpleName());
             throw new RuntimeException(e);
         }
 
@@ -194,7 +203,7 @@ public class EventoService {
         InversorEntity inversor = inversorRepository.findById(idInversorUfsm)
                 .orElseThrow(() -> new RuntimeException("Evento interno não encontrado"));
 
-        double valorPotenciaW = calcularPorcentagemPotencia(dto.value(), inversor.getId(), dto.type());
+        double valorPotenciaW = potenciaEmWattsDoEventoUfsm(dto);
 
         EventoUFSMEntity eventoUFSMEntity = new EventoUFSMEntity();
         eventoUFSMEntity.setEvento(evento);
@@ -289,116 +298,85 @@ public class EventoService {
 
 
     public String publicarDTOApiUFSM(EventoFrontDTO eventoFrontDTO) {
-
-        long agora = System.currentTimeMillis();
-
-
-
-        // inversor trabalha com %
-        Double valorPorcentagem = calculoPotenciaParaPorcentagem(eventoFrontDTO, idInversorUfsm);
-
-        if (eventoFrontDTO.startTime() <= agora) {
-
-
-            long duracaoMs = eventoFrontDTO.endTime() - agora;
-            long duracaoSegundos = (long) Math.ceil(duracaoMs / 1000.0);
-
-            EventoImediatoDTO eventoImediatoDTO =
-                    new EventoImediatoDTO(valorPorcentagem, (int) duracaoSegundos);
-
-            try {
-
-                System.out.println(urlUFSM + "/cmd/" + eventoFrontDTO.type());
-
-                String resposta = restClient.post()
-                        .uri(urlUFSM + "/cmd/" + eventoFrontDTO.type())
-                        .body(eventoImediatoDTO)
-                        .retrieve()
-                        .body(String.class);
-
-
-                return resposta;
-
-            } catch (Exception e) {
-                System.out.println("Erro ao publicar API UFSM");
-                e.printStackTrace();
-                throw e;
-            }
-        }
-
-
-        else {
-
-            String startIso = Instant.ofEpochMilli(eventoFrontDTO.startTime()).toString();
-            String endIso = Instant.ofEpochMilli(eventoFrontDTO.endTime()).toString();
-
-            EventoAgendadoDTO eventoAgendadoDTO = new EventoAgendadoDTO(valorPorcentagem, startIso,  endIso);
-
-
-            try {
-
-                System.out.println("Endpoint schedule: " + urlUFSM + "/schedule/" + eventoFrontDTO.type());
-                String resposta = restClient.post()
-                        .uri(urlUFSM + "/schedule/" + eventoFrontDTO.type())
-                        .body(eventoAgendadoDTO)
-                        .retrieve()
-                        .body(String.class);
-
-
-                return resposta;
-
-            } catch (Exception e) {
-                e.printStackTrace();
-                throw e;
-            }
-        }
+        String startIso = Instant.ofEpochMilli(eventoFrontDTO.startTime()).toString();
+        String endIso = Instant.ofEpochMilli(eventoFrontDTO.endTime()).toString();
+        EventoAgendadoDTO comando = new EventoAgendadoDTO(
+                eventoFrontDTO.type(), valorParaApiUfsm(eventoFrontDTO), startIso, endIso);
+        log.info("Comando UFSM tipo={} início={} solicitadoW={} valorEnviado={} unidade={}",
+                comando.type(), startIso, eventoFrontDTO.value(), comando.value(),
+                comando.type() == TipoEvento.limit_charge ? "W" : "%");
+        return enviarComando("UFSM", urlUFSM, "/events/create", comando);
     }
 
-    //ok nao mexo
+    private double valorParaApiUfsm(EventoFrontDTO dto) {
+        return dto.type() == TipoEvento.limit_charge
+                ? calculoInversor(idInversorUfsm, dto.value(), dto.type())
+                : calculoPotenciaParaPorcentagem(dto, idInversorUfsm);
+    }
+
+    private double potenciaEmWattsDoEventoUfsm(EventoFrontDTO dto) {
+        return dto.type() == TipoEvento.limit_charge
+                ? dto.value()
+                : calcularPorcentagemPotencia(dto.value(), idInversorUfsm, dto.type());
+    }
+
     public String publicarDTOApiEnergy2Go(EventoFrontDTO eventoFrontDTO) {
-
-        // inversor trabalha com %
         Double valorPorcentagem = calculoPotenciaParaPorcentagem(eventoFrontDTO, idInversorE2G);
+        log.info("Comando Energy2Go tipo={} início={} solicitadoW={} levelEnviadoPct={}",
+                eventoFrontDTO.type(), Instant.ofEpochMilli(eventoFrontDTO.startTime()),
+                eventoFrontDTO.value(), valorPorcentagem);
+        return enviarComando("Energy2Go", urlEnergy2Go, "/" + eventoFrontDTO.type(),
+                new EventoDTOE2G(valorPorcentagem));
+    }
 
-        EventoDTOE2G dtoEnergy = new EventoDTOE2G(valorPorcentagem);
+    private String enviarComando(String destino, String urlBase, String caminho, Object comando) {
+        String resposta = registrarChamadaExterna(destino, "POST", caminho, () -> restClient.post()
+                .uri(urlBase + caminho)
+                .body(comando)
+                .retrieve()
+                .toEntity(String.class));
+        String resumo = resposta == null || resposta.isBlank() ? "(sem corpo)"
+                : resposta.substring(0, Math.min(resposta.length(), 500)).replaceAll("\\p{Cntrl}", " ");
+        log.info("Corpo da resposta do comando destino={} rota={} resposta={}", destino, caminho, resumo);
+        return resposta;
+    }
 
-
+    private <T> T registrarChamadaExterna(String destino, String metodo, String caminho,
+                                         Supplier<ResponseEntity<T>> chamada) {
+        log.info("Requisição externa iniciada destino={} método={} rota={}", destino, metodo, caminho);
         try {
-
-            System.out.println(urlEnergy2Go + "/" + eventoFrontDTO.type());
-
-            return restClient.post()
-                    .uri(urlEnergy2Go + "/" + eventoFrontDTO.type())
-                    .body(dtoEnergy)
-                    .retrieve()
-                    .body(String.class);
-
-        } catch (Exception e) {
-            System.out.println("Erro ao publicar API ENERGY");
-            e.printStackTrace();
+            ResponseEntity<T> resposta = chamada.get();
+            log.info("Resposta externa destino={} método={} rota={} status={}",
+                    destino, metodo, caminho, resposta.getStatusCode().value());
+            return resposta.getBody();
+        } catch (RestClientResponseException e) {
+            log.warn("Erro HTTP externo destino={} método={} rota={} status={}",
+                    destino, metodo, caminho, e.getStatusCode().value());
+            throw e;
+        } catch (RuntimeException e) {
+            Throwable causa = e;
+            while (causa.getCause() != null && causa.getCause() != causa) {
+                causa = causa.getCause();
+            }
+            log.warn("Falha na chamada externa destino={} método={} rota={} erro={} causa={}",
+                    destino, metodo, caminho, e.getClass().getSimpleName(), causa.getClass().getSimpleName());
             throw e;
         }
-
     }
 
     public EventoFrontDTO[] buscarEventos(){
 
-        try {
-            return restClient.get()
-                    .uri(urlUFSM +"/events")
-                    .retrieve()
-                    .body(EventoFrontDTO[].class);
-        } catch (Exception e) {
-            e.printStackTrace();
-            throw e;
-        }
+        return registrarChamadaExterna("UFSM", "GET", "/events", () -> restClient.get()
+                .uri(urlUFSM + "/events")
+                .retrieve()
+                .toEntity(EventoFrontDTO[].class));
     }
 
 
     //busco na API para pegar o ID com base na data e tipo evento (tabela chave)
     public EventoFrontDTO buscarEventoApi(EventoFrontDTO dto) {
 
-        Double valorConvertido = calculoPotenciaParaPorcentagem(dto, idInversorUfsm);
+        double valorConvertido = valorParaApiUfsm(dto);
 
 
         LocalDateTime dataInicialDto = Instant.ofEpochMilli(dto.startTime())
@@ -434,7 +412,9 @@ public class EventoService {
             boolean mesmaPotencia = Math.abs(evento.value() - valorConvertido) < 1;
 
             if (mesmaChave && mesmaPotencia) {
-                System.out.println("Evento encontrado: " + evento.id());
+                log.info("Evento registrado na UFSM id={} tipo={} inícioMs={} valorRegistrado={} unidade={}",
+                        evento.id(), evento.type(), evento.startTime(), evento.value(),
+                        evento.type() == TipoEvento.limit_charge ? "W" : "%");
                 return evento;
             }
         }
@@ -459,7 +439,7 @@ public class EventoService {
                     .toLocalDateTime()
                     .truncatedTo(ChronoUnit.MINUTES);
 
-            double valor = calcularPorcentagemPotencia(dto.value(), idInversorUfsm, dto.type());
+            double valor = potenciaEmWattsDoEventoUfsm(dto);
 
             EventoUFSMEntity eventoUfsm = eventoUFSMRepository
                     .findByIdApi(dto.id())
@@ -522,29 +502,7 @@ public class EventoService {
 
 
     public String deletarEventoEnergy2Go() {
-
-
-
-
-        EventoDTOE2G dtoEnergy = new EventoDTOE2G(0.0);
-
-
-        try {
-
-            System.out.println(urlEnergy2Go + "/" + TipoEvento.inject);
-
-            return restClient.post()
-                    .uri(urlEnergy2Go + "/" + TipoEvento.inject)
-                    .body(dtoEnergy)
-                    .retrieve()
-                    .body(String.class);
-
-        } catch (Exception e) {
-            System.out.println("Erro ao deletar: " + e.getMessage());
-            e.printStackTrace();
-            throw e;
-        }
-
+        return enviarComando("Energy2Go", urlEnergy2Go, "/" + TipoEvento.inject, new EventoDTOE2G(0.0));
     }
 
 
@@ -618,10 +576,10 @@ public class EventoService {
 
 
     public boolean verificarEvento(long dataInicial, long dataFinal){
-        EventoFrontDTO[] eventos = restClient.get()
-                .uri(urlUFSM +"/events")
+        EventoFrontDTO[] eventos = registrarChamadaExterna("UFSM", "GET", "/events", () -> restClient.get()
+                .uri(urlUFSM + "/events")
                 .retrieve()
-                .body(EventoFrontDTO[].class);
+                .toEntity(EventoFrontDTO[].class));
 
         for(EventoFrontDTO evento : eventos){
             long dataInicialDTO = evento.startTime();
@@ -674,7 +632,6 @@ public class EventoService {
     public Double calcularPorcentagemPotencia(Double porcentagem, Integer idInversor, TipoEvento tipo) {
 
 
-        System.out.println("Porcentagem entrada: "+ porcentagem);
 
         InversorEntity inversor = inversorRepository.findById(idInversor)
                 .orElseThrow(() -> new RuntimeException("Inversor não encontrado"));
@@ -705,7 +662,6 @@ public class EventoService {
             }
         }
 
-        System.out.println("*** Porcentagem Potencia: " + potencia);
         return potencia;
     }
 
@@ -713,7 +669,7 @@ public class EventoService {
 
     //preciso do EventoFrontDTO -> pq faz as conversões dps em publicarDTOApiEnergy2Go
 
-    public String agendarEventoEnergy(EventoFrontDTO dto){
+    private String agendarEventoEnergy(EventoEntity evento, EventoFrontDTO dto){
 
         LocalDateTime inicio = Instant.ofEpochMilli(dto.startTime())
                 .atZone(ZoneId.systemDefault()).toLocalDateTime();
@@ -733,22 +689,36 @@ public class EventoService {
         }
 
 
+        log.info("Agendando Energy2Go tipo={} início={} fim={} atrasoInícioMs={} atrasoFimMs={}",
+                dto.type(), Instant.ofEpochMilli(dto.startTime()), Instant.ofEpochMilli(dto.endTime()),
+                atrasoInicio, atrasoFim);
+
         scheduler.schedule(() -> {
             try {
-                System.out.println("Iniciando evento Energy");
+                log.info("Executando início Energy2Go tipo={}", dto.type());
                 publicarDTOApiEnergy2Go(dto);
+                log.info("Energy2Go aceitou o comando tipo={} inícioMs={}", dto.type(), dto.startTime());
             } catch (Exception e) {
-                System.out.println("Erro ao iniciar evento Energy: " + e.getMessage());
+                log.warn("Envio do comando à Energy2Go sem confirmação tipo={} inícioMs={} erro={}",
+                        dto.type(), dto.startTime(), e.getClass().getSimpleName());
+                return;
+            }
+
+            try {
+                salvarEventoEnergy2Go(evento, dto);
+            } catch (RuntimeException e) {
+                log.warn("Falha ao salvar parcela aceita pela Energy2Go eventoId={} erro={}",
+                        evento.getId(), e.getClass().getSimpleName());
             }
         }, atrasoInicio, TimeUnit.MILLISECONDS);
 
 
         scheduler.schedule(() -> {
             try {
-                System.out.println("Finalizando evento Energy");
+                log.info("Executando encerramento Energy2Go tipo={}", dto.type());
                 deletarEventoEnergy2Go();
             } catch (Exception e) {
-                System.out.println("Erro ao finalizar evento Energy: " + e.getMessage());
+                log.warn("Falha ao finalizar evento Energy2Go tipo={} erro={}", dto.type(), e.getClass().getSimpleName());
             }
         }, atrasoFim, TimeUnit.MILLISECONDS);
 
@@ -783,10 +753,10 @@ public class EventoService {
 //        scheduler.schedule(() -> {
 //
 //            try {
-//                System.out.println("Finalizando evento Energy");
+//                log.info("Executando encerramento Energy2Go tipo={}", dto.type());
 //                deletarEventoEnergy2Go();
 //            } catch (Exception e) {
-//                System.out.println("Erro ao finalizar evento Energy: " + e.getMessage());
+//                log.warn("Falha ao finalizar evento Energy2Go tipo={} erro={}", dto.type(), e.getClass().getSimpleName());
 //            }
 //        }, duracao, TimeUnit.MILLISECONDS);
 //
