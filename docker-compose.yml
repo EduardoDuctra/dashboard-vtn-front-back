@@ -1,31 +1,39 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:15
     container_name: vtn-postgres
+    restart: always
     environment:
       POSTGRES_DB: vtn_ufsm_e2g
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: 2016010124
     ports:
       - '5007:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
   backend:
     build: ./API-e2g-vtn/vtn
     container_name: vtn-backend
+    restart: always
     ports:
       - '5006:8080'
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     environment:
       - SPRING_PROFILES_ACTIVE=docker
 
   frontend:
     build: ./interface-e2g
     container_name: vtn-frontend
+    restart: always
     ports:
       - '5005:80'
     depends_on:
@@ -33,20 +41,3 @@ services:
 
 volumes:
   postgres_data:
-
-# version: '3.8'
-
-# services:
-#   backend:
-#     build: ./API-e2g-vtn/vtn
-#     container_name: vtn-backend
-#     ports:
-#       - '5006:8080'
-
-#   frontend:
-#     build: ./interface-e2g
-#     container_name: vtn-frontend
-#     ports:
-#       - '5005:80'
-#     depends_on:
-#       - backend
