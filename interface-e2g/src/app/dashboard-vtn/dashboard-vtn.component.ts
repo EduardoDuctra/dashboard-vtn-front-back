@@ -71,7 +71,7 @@ export class DashboardVtnComponent {
   agendar = false;
 
   statusAtivo = false;
-  horasReducao: number | null = null;
+  duracaoMinutos: number | null = null;
 
   potenciaAtual: number | null = null;
 
@@ -87,7 +87,7 @@ export class DashboardVtnComponent {
 
   formReducao = this.fb.group({
     potencia: ['', Validators.required],
-    tempo: ['', Validators.required],
+    tempo: ['', [Validators.required, Validators.min(1)]],
   });
 
   ngOnInit() {
@@ -134,7 +134,7 @@ export class DashboardVtnComponent {
       return;
     }
 
-    const tempo = Number(this.formReducao.value.tempo);
+    const duracaoMinutos = Number(this.formReducao.value.tempo);
 
     let inicio: Date;
 
@@ -151,7 +151,7 @@ export class DashboardVtnComponent {
       inicio = new Date();
     }
 
-    const fim = new Date(inicio.getTime() + tempo * 60 * 60 * 1000);
+    const fim = new Date(inicio.getTime() + duracaoMinutos * 60_000);
 
     const valorDigitado = Number(this.formReducao.value.potencia);
 
@@ -191,9 +191,12 @@ export class DashboardVtnComponent {
     if (inicio <= new Date()) {
       this.statusAtivo = true;
       this.dataFim = fim;
+      this.duracaoMinutos = duracaoMinutos;
       this.monitorarStatus();
     }
   }
+
+  private temporizadorFim?: ReturnType<typeof setTimeout>;
 
   getEventos() {
     this.vtnService.buscarEventos().subscribe({
@@ -227,6 +230,8 @@ export class DashboardVtnComponent {
       this.statusAtivo = true;
       this.tipoEventoAtivo = this.eventoAtivo.type;
       this.dataFim = new Date(this.eventoAtivo.endTime);
+      this.duracaoMinutos =
+        (this.dataFim.getTime() - new Date(this.eventoAtivo.startTime).getTime()) / 60_000;
       this.potenciaAtual = this.eventoAtivo.value;
 
       this.monitorarStatus();
@@ -234,11 +239,13 @@ export class DashboardVtnComponent {
       this.statusAtivo = false;
       this.tipoEventoAtivo = null;
       this.dataFim = null;
+      this.duracaoMinutos = null;
       this.potenciaAtual = null;
     }
   }
 
   monitorarStatus() {
+    clearTimeout(this.temporizadorFim);
     if (!this.dataFim) {
       return;
     }
@@ -253,11 +260,10 @@ export class DashboardVtnComponent {
       return;
     }
 
-    setTimeout(() => {
-      this.statusAtivo = false;
-      this.dataFim = null;
+    this.temporizadorFim = setTimeout(() => {
       localStorage.removeItem('dataFim');
       localStorage.removeItem('statusAtivo');
+      this.verificarEventosAtivos();
     }, tempoRestante);
   }
 

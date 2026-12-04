@@ -105,8 +105,11 @@
               </mat-form-field>
 
               <mat-form-field class="full-width" appearance="outline">
-                <mat-label>Tempo de redução (horas)</mat-label>
-                <input matInput type="number" formControlName="tempo" />
+                <mat-label>Duração do evento (minutos)</mat-label>
+                <input matInput type="number" formControlName="tempo" min="1" step="any" />
+                <mat-error *ngIf="formReducao.controls.tempo.hasError('min')">
+                  Informe pelo menos 1 minuto.
+                </mat-error>
               </mat-form-field>
 
               <div class="botoes-container">
@@ -159,7 +162,7 @@
                   <ng-container *ngIf="statusAtivo">
                     Solicitação aceita com
                     {{ (potenciaAtual ?? 0) / 1000 | number: '1.2-2' }}kW por
-                    {{ horasReducao }} horas
+                    {{ duracaoMinutos | number: '1.0-2' }} min
                     <br />
                     Potência ajustada até {{ dataFim | date: 'HH:mm' }}
                   </ng-container>
