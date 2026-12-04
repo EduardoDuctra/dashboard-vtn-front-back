@@ -24,7 +24,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -151,13 +150,11 @@ public class EventoService {
 
         LocalDateTime dataInicial = Instant.ofEpochMilli(dto.startTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
         LocalDateTime dataFinal = Instant.ofEpochMilli(dto.endTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
         EventoEntity novoEvento = new EventoEntity();
 
@@ -191,13 +188,11 @@ public class EventoService {
 
         LocalDateTime dataInicial = Instant.ofEpochMilli(dto.startTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
         LocalDateTime dataFinal = Instant.ofEpochMilli(dto.endTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
 
         InversorEntity inversor = inversorRepository.findById(idInversorUfsm)
@@ -205,7 +200,10 @@ public class EventoService {
 
         double valorPotenciaW = potenciaEmWattsDoEventoUfsm(dto);
 
-        EventoUFSMEntity eventoUFSMEntity = new EventoUFSMEntity();
+        EventoUFSMEntity eventoUFSMEntity = eventoUFSMRepository.findByEvento(evento);
+        if (eventoUFSMEntity == null) {
+            eventoUFSMEntity = new EventoUFSMEntity();
+        }
         eventoUFSMEntity.setEvento(evento);
         eventoUFSMEntity.setDataInicial(dataInicial);
         eventoUFSMEntity.setDataFinal(dataFinal);
@@ -230,13 +228,11 @@ public class EventoService {
 
         LocalDateTime dataInicial = Instant.ofEpochMilli(eventoFrontDTO.startTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
         LocalDateTime dataFinal = Instant.ofEpochMilli(eventoFrontDTO.endTime())
                 .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
+                .toLocalDateTime();
 
         InversorEntity inversor = inversorRepository.findById(idInversorE2G)
                 .orElseThrow(() -> new RuntimeException("Evento interno não encontrado"));
@@ -301,17 +297,17 @@ public class EventoService {
         String startIso = Instant.ofEpochMilli(eventoFrontDTO.startTime()).toString();
         String endIso = Instant.ofEpochMilli(eventoFrontDTO.endTime()).toString();
         EventoAgendadoDTO comando = new EventoAgendadoDTO(
-                eventoFrontDTO.type(), valorParaApiUfsm(eventoFrontDTO), startIso, endIso);
+                eventoFrontDTO.type(), valorParaComando(eventoFrontDTO, idInversorUfsm), startIso, endIso);
         log.info("Comando UFSM tipo={} início={} solicitadoW={} valorEnviado={} unidade={}",
                 comando.type(), startIso, eventoFrontDTO.value(), comando.value(),
                 comando.type() == TipoEvento.limit_charge ? "W" : "%");
         return enviarComando("UFSM", urlUFSM, "/events/create", comando);
     }
 
-    private double valorParaApiUfsm(EventoFrontDTO dto) {
+    private double valorParaComando(EventoFrontDTO dto, int idInversor) {
         return dto.type() == TipoEvento.limit_charge
-                ? calculoInversor(idInversorUfsm, dto.value(), dto.type())
-                : calculoPotenciaParaPorcentagem(dto, idInversorUfsm);
+                ? calculoInversor(idInversor, dto.value(), dto.type())
+                : calculoPotenciaParaPorcentagem(dto, idInversor);
     }
 
     private double potenciaEmWattsDoEventoUfsm(EventoFrontDTO dto) {
@@ -321,12 +317,12 @@ public class EventoService {
     }
 
     public String publicarDTOApiEnergy2Go(EventoFrontDTO eventoFrontDTO) {
-        Double valorPorcentagem = calculoPotenciaParaPorcentagem(eventoFrontDTO, idInversorE2G);
-        log.info("Comando Energy2Go tipo={} início={} solicitadoW={} levelEnviadoPct={}",
+        double level = calculoInversor(idInversorE2G, eventoFrontDTO.value(), eventoFrontDTO.type());
+        log.info("Comando Energy2Go tipo={} início={} solicitadoW={} levelEnviado={} unidade=W",
                 eventoFrontDTO.type(), Instant.ofEpochMilli(eventoFrontDTO.startTime()),
-                eventoFrontDTO.value(), valorPorcentagem);
+                eventoFrontDTO.value(), level);
         return enviarComando("Energy2Go", urlEnergy2Go, "/" + eventoFrontDTO.type(),
-                new EventoDTOE2G(valorPorcentagem));
+                new EventoDTOE2G(level));
     }
 
     private String enviarComando(String destino, String urlBase, String caminho, Object comando) {
@@ -376,39 +372,13 @@ public class EventoService {
     //busco na API para pegar o ID com base na data e tipo evento (tabela chave)
     public EventoFrontDTO buscarEventoApi(EventoFrontDTO dto) {
 
-        double valorConvertido = valorParaApiUfsm(dto);
+        double valorConvertido = valorParaComando(dto, idInversorUfsm);
 
 
-        LocalDateTime dataInicialDto = Instant.ofEpochMilli(dto.startTime())
-                .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
-
-        LocalDateTime dataFinalDto = Instant.ofEpochMilli(dto.endTime())
-                .atZone(ZoneId.systemDefault())
-                .toLocalDateTime()
-                .truncatedTo(ChronoUnit.MINUTES);
-
-        String chaveDto = dto.type() + "_" + dataInicialDto + "_" + dataFinalDto;
-
-        EventoFrontDTO[] eventos = buscarEventos();
-
-        for (EventoFrontDTO evento : eventos) {
-
-
-            LocalDateTime dataInicialApi = Instant.ofEpochMilli(evento.startTime())
-                    .atZone(ZoneId.systemDefault())
-                    .toLocalDateTime()
-                    .truncatedTo(ChronoUnit.MINUTES);
-
-            LocalDateTime dataFinalApi = Instant.ofEpochMilli(evento.endTime())
-                    .atZone(ZoneId.systemDefault())
-                    .toLocalDateTime()
-                    .truncatedTo(ChronoUnit.MINUTES);
-
-            String chaveApi = evento.type() + "_" + dataInicialApi + "_" + dataFinalApi;
-
-            boolean mesmaChave = chaveApi.equals(chaveDto);
+        for (EventoFrontDTO evento : buscarEventos()) {
+            boolean mesmaChave = evento.type() == dto.type()
+                    && evento.startTime().equals(dto.startTime())
+                    && evento.endTime().equals(dto.endTime());
             boolean mesmaPotencia = Math.abs(evento.value() - valorConvertido) < 1;
 
             if (mesmaChave && mesmaPotencia) {
@@ -431,13 +401,11 @@ public class EventoService {
 
             LocalDateTime dataInicial = Instant.ofEpochMilli(dto.startTime())
                     .atZone(ZoneId.systemDefault())
-                    .toLocalDateTime()
-                    .truncatedTo(ChronoUnit.MINUTES);
+                    .toLocalDateTime();
 
             LocalDateTime dataFinal = Instant.ofEpochMilli(dto.endTime())
                     .atZone(ZoneId.systemDefault())
-                    .toLocalDateTime()
-                    .truncatedTo(ChronoUnit.MINUTES);
+                    .toLocalDateTime();
 
             double valor = potenciaEmWattsDoEventoUfsm(dto);
 
@@ -459,7 +427,8 @@ public class EventoService {
 
             String chave = dto.type() + "_" + dataInicial + "_" + dataFinal;
 
-            Optional<EventoEntity> eventoOpt = eventoRepository.findByChave(chave);
+            Optional<EventoEntity> eventoOpt = Optional.ofNullable(eventoUfsm.getEvento())
+                    .or(() -> eventoRepository.findByChave(chave));
 
             EventoEntity evento = eventoOpt.orElseGet(() -> {
                 EventoEntity novo = new EventoEntity();
@@ -695,6 +664,10 @@ public class EventoService {
 
         scheduler.schedule(() -> {
             try {
+                if (eventoRepository.findById(evento.getId())
+                        .filter(atual -> atual.getStatus() == StatusEvento.ATIVO).isEmpty()) {
+                    return;
+                }
                 log.info("Executando início Energy2Go tipo={}", dto.type());
                 publicarDTOApiEnergy2Go(dto);
                 log.info("Energy2Go aceitou o comando tipo={} inícioMs={}", dto.type(), dto.startTime());
@@ -715,8 +688,17 @@ public class EventoService {
 
         scheduler.schedule(() -> {
             try {
+                if (eventoRepository.findById(evento.getId())
+                        .filter(atual -> atual.getStatus() == StatusEvento.ATIVO).isEmpty()) {
+                    return;
+                }
                 log.info("Executando encerramento Energy2Go tipo={}", dto.type());
                 deletarEventoEnergy2Go();
+                EventoEnergy2GoEntity e2g = eventoE2GRepository.findByEvento(evento);
+                if (e2g != null) {
+                    e2g.setStatus(StatusEvento.INATIVO);
+                    eventoE2GRepository.save(e2g);
+                }
             } catch (Exception e) {
                 log.warn("Falha ao finalizar evento Energy2Go tipo={} erro={}", dto.type(), e.getClass().getSimpleName());
             }
